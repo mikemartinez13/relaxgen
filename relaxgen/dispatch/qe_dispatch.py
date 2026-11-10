@@ -28,6 +28,13 @@ queued jobs on that backend and releases them once none is waiting.  Jobs whose
 names start with one of the rule's ``peer_prefixes`` belong to other dispatch
 campaigns, which share the GPUs through their ``max_jobs`` caps instead.
 
+A backend with ``min_balance_su`` charges the account named by its
+``--account`` sbatch argument: once that account's MAM balance falls below the
+floor, ``tick`` stops submitting to the backend and cancels its queued jobs,
+which Slurm would otherwise start and kill at once for lack of funds.  With
+``"prefer_started": true`` the pool serves relaxations that already ran before
+new ones, so a limited budget finishes work in progress first.
+
 A manifest task with ``"withdrawn": true`` is no longer wanted: ``tick``
 cancels all of its jobs, queued or running, and never submits it again.
 
@@ -73,6 +80,7 @@ ACTIVE_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "REQUEUED", 
 # Pending reasons of a job that is waiting only for nodes, not on a hold or dependency.
 WAITING_FOR_NODES = {"None", "Priority", "Resources"}
 HISTORY_WINDOW = "now-3days"
+MAM_BALANCE = "/opt/mam/current/bin/mam-balance"
 CLAIM_REFRESH_SECONDS = 60
 PREEMPT_POLL_SECONDS = 10
 
@@ -154,6 +162,15 @@ class SlurmCLI:
                 parse_slurm_time(start) if state != "PENDING" else None, partition, reason,
             )
         return jobs
+
+    def available_su(self, account: str) -> float | None:
+        """The account's spendable SU in MAM (summed over its funds), or None if unreadable."""
+
+        try:
+            output = self._run([MAM_BALANCE, "-a", account, "--quiet", "--show", "Available"])
+            return sum(float(value) for value in output.split())
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            return None
 
     def pending_jobs(self, partitions: Sequence[str]) -> list[QueuedJob]:
         """Array elements of all of this user's pending jobs in ``partitions``."""
@@ -413,6 +430,18 @@ def relax_backend_gate(
     return True, f"ok: {step / 60:.0f} min steps ({source})"
 
 
+def charged_account(backend: dict[str, Any]) -> str | None:
+    """The Slurm account a backend's sbatch arguments name, if any."""
+
+    args = backend["sbatch_args"]
+    for position, arg in enumerate(args):
+        if arg.startswith("--account="):
+            return arg.split("=", 1)[1]
+        if arg in ("-A", "--account") and position + 1 < len(args):
+            return args[position + 1]
+    return None
+
+
 def competes_for_gpus(job: QueuedJob, rule: dict[str, Any]) -> bool:
     """Whether ``job`` waits for GPUs that a backend's ``yield_to`` rule describes.
 
@@ -603,10 +632,31 @@ def _tick(dispatch_dir: Path, slurm: SlurmCLI, *, dry_run: bool, now: datetime) 
             enabled, reason = False, "no runtime or wait estimate"
         if enabled and config.get("workload") == "relax":
             enabled, reason = relax_backend_gate(backend, config, events, check_wall, now, estimate)
+        unfunded = False
+        if backend.get("min_balance_su") is not None:
+            account = charged_account(backend)
+            balance = slurm.available_su(account) if account else None
+            if balance is None or balance < backend["min_balance_su"]:
+                unfunded = True
+                enabled, reason = False, f"{account} balance {balance} SU is below {backend['min_balance_su']} SU"
         active_subs = [
             sub for sub in all_subs if sub["backend"] == backend["name"] and sub.get("state") in ACTIVE_STATES
         ]
-        backends.append({**backend, **estimate, "enabled": enabled, "reason": reason, "active": len(active_subs)})
+        backends.append({**backend, **estimate, "enabled": enabled, "reason": reason,
+                         "active": len(active_subs), "unfunded": unfunded})
+
+    # A backend whose account ran low gives up its queued jobs: Slurm would start
+    # them and cancel them at once for lack of funds.
+    unfunded = {b["name"] for b in backends if b["unfunded"]}
+    starved = [sub for sub in all_subs if sub["backend"] in unfunded and sub.get("state") == "PENDING"]
+    if starved:
+        decisions.append({"action": "cancel_unfunded", "jobs": [sub["job_key"] for sub in starved]})
+        if not dry_run:
+            slurm.cancel([sub["job_key"] for sub in starved])
+            for sub in starved:
+                sub["state"] = "CANCELLED"
+        for backend in backends:
+            backend["active"] -= sum(1 for sub in starved if sub["backend"] == backend["name"])
 
     # 5. Plan submissions.  GPU backends serve the head of the pool, then the
     #    units running on CPU; CPU backends take tail units whose expected GPU
@@ -621,6 +671,10 @@ def _tick(dispatch_dir: Path, slurm: SlurmCLI, *, dry_run: bool, now: datetime) 
         return any(
             event["backend"] == name and zero_progress(event) for event in events.get(index, [])
         )
+
+    if config.get("prefer_started"):
+        # Relaxations that already ran come first (stable, so manifest order otherwise).
+        pool.sort(key=lambda index: units[str(index)]["attempts"] == 0)
 
     plan: list[tuple[int, dict[str, Any]]] = []
     # A GPU backend capped at zero jobs is switched off, not a queue CPU work waits behind.

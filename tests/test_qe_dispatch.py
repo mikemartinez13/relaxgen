@@ -27,7 +27,11 @@ class FakeSlurm:
         self.submitted: list[list[str]] = []
         self.cancelled: list[str] = []
         self.others: list[QueuedJob] = []
+        self.balances: dict[str, float] = {}
         self.next_id = 1000
+
+    def available_su(self, account):
+        return self.balances.get(account)
 
     def active_jobs(self, name: str) -> dict[str, JobInfo]:
         return {k: j for k, j in self.jobs.items() if j.state in {"PENDING", "RUNNING"}}
@@ -289,6 +293,34 @@ class DispatchTest(unittest.TestCase):
         summary = tick(self.dispatch, FakeSlurm(), now=NOW)
         self.assertFalse(claim.exists())
         self.assertIn("release_stale_claim", [d["action"] for d in summary["decisions"]])
+
+    def test_backend_below_its_account_floor_stops_and_drops_queued_jobs(self):
+        paid = {**backend("gpu", "gpu", max_jobs=3), "sbatch_args": ["--account=paid"], "min_balance_su": 1000}
+        self.configure([paid])
+        slurm = FakeSlurm()
+        slurm.balances["paid"] = 5000.0
+        tick(self.dispatch, slurm, now=NOW)
+        queued = sorted(slurm.jobs)
+        self.assertEqual(len(queued), 3)
+        slurm.jobs[queued[0]].state = "RUNNING"
+        slurm.balances["paid"] = 900.0
+        summary = tick(self.dispatch, slurm, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.submitted_backends(summary), [])
+        self.assertEqual(sorted(slurm.cancelled), queued[1:])     # the running job keeps going
+        self.assertFalse(summary["backends"][0]["enabled"])
+        slurm.balances.pop("paid")                                # an unreadable balance also stops it
+        self.assertEqual(self.submitted_backends(tick(self.dispatch, slurm, now=NOW + timedelta(minutes=20))), [])
+
+    def test_prefer_started_serves_relaxations_that_already_ran(self):
+        self.configure([backend("gpu", "gpu", max_jobs=2)])
+        config = json.loads((self.dispatch / "config.json").read_text())
+        write_json_atomic(self.dispatch / "config.json", {**config, "prefer_started": True})
+        for task in (7, 9):
+            write_json_atomic(self.dispatch / "events" / f"{task}__j1_{task}.json",
+                              {"task_index": task, "backend": "gpu", "outcome": "terminated",
+                               "converged": False, "progress_frames": 3, "return_code": None})
+        summary = tick(self.dispatch, FakeSlurm(), now=NOW)
+        self.assertEqual(self.submitted_backends(summary), [(7, "gpu"), (9, "gpu")])
 
     def test_units_fail_after_max_attempts(self):
         self.configure([backend("gpu", "gpu", max_jobs=10)])
