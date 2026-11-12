@@ -311,6 +311,19 @@ class DispatchTest(unittest.TestCase):
         slurm.balances.pop("paid")                                # an unreadable balance also stops it
         self.assertEqual(self.submitted_backends(tick(self.dispatch, slurm, now=NOW + timedelta(minutes=20))), [])
 
+    def test_allowed_accounts_never_spills_onto_another_account(self):
+        paid = {**backend("gpu", "gpu", max_jobs=2), "sbatch_args": ["--account=paid"], "min_balance_su": 1000}
+        self.configure([paid, backend("cpu", "cpu", max_jobs=4)])   # cpu charges the default account
+        config = json.loads((self.dispatch / "config.json").read_text())
+        write_json_atomic(self.dispatch / "config.json", {**config, "allowed_accounts": ["paid"]})
+        slurm = FakeSlurm()
+        slurm.balances["paid"] = 5000.0
+        self.assertEqual({b for _, b in self.submitted_backends(tick(self.dispatch, slurm, now=NOW))}, {"gpu"})
+        slurm.balances["paid"] = 10.0                                # out of funds: nothing goes anywhere
+        summary = tick(self.dispatch, slurm, now=NOW + timedelta(minutes=10))
+        self.assertEqual(self.submitted_backends(summary), [])
+        self.assertFalse(any(b["enabled"] for b in summary["backends"]))
+
     def test_prefer_started_serves_relaxations_that_already_ran(self):
         self.configure([backend("gpu", "gpu", max_jobs=2)])
         config = json.loads((self.dispatch / "config.json").read_text())

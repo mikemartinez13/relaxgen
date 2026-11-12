@@ -32,6 +32,10 @@ A backend with ``min_balance_su`` charges the account named by its
 ``--account`` sbatch argument: once that account's MAM balance falls below the
 floor, ``tick`` stops submitting to the backend and cancels its queued jobs,
 which Slurm would otherwise start and kill at once for lack of funds.  With
+``"allowed_accounts": [...]`` in the config, a backend that charges any other
+account (or names none, so charges the user's default) never submits, and its
+queued jobs are cancelled: a campaign out of funds stops rather than spilling
+onto another allocation.  With
 ``"prefer_started": true`` the pool serves relaxations that already ran before
 new ones, so a limited budget finishes work in progress first.
 
@@ -639,6 +643,11 @@ def _tick(dispatch_dir: Path, slurm: SlurmCLI, *, dry_run: bool, now: datetime) 
             if balance is None or balance < backend["min_balance_su"]:
                 unfunded = True
                 enabled, reason = False, f"{account} balance {balance} SU is below {backend['min_balance_su']} SU"
+        allowed = config.get("allowed_accounts")
+        if allowed is not None and charged_account(backend) not in allowed:
+            unfunded = True
+            enabled, reason = False, (f"charges {charged_account(backend) or 'the default account'}, "
+                                      f"not one of allowed_accounts {allowed}")
         active_subs = [
             sub for sub in all_subs if sub["backend"] == backend["name"] and sub.get("state") in ACTIVE_STATES
         ]
