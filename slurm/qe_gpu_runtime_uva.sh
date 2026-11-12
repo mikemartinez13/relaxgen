@@ -31,6 +31,11 @@ export SLURM_CPU_BIND_TYPE=cores
 export SLURM_MPI_TYPE=pmix
 export OMPI_MCA_btl=^openib
 export UCX_WARN_UNUSED_ENV_VARS=n
+# Since the Slurm 25.05 / job_container/tmpfs update (by 2026-11-10), PMIx's
+# shared-memory data store cannot open its backing file inside the job and
+# MPI_Init aborts with PMIX_ERR_FILE_OPEN_FAILURE (gds_shmem2.c) and exit 14.
+# The hash store avoids the file.
+export PMIX_MCA_gds=hash
 # srun refuses to start when more than one of SLURM_MEM_PER_{CPU,GPU,NODE} is
 # set, which happens when the job inherits SLURM_MEM_PER_CPU from the shell that
 # submitted it (sbatch --export=ALL).  The GPU launchers ask for memory per node.
