@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -67,6 +67,12 @@ class FakeSlurm:
     def release(self, keys):
         for key in keys:
             self.jobs[key].reason = "Priority"
+
+    def job_nodes(self, keys):
+        return {k: self.nodes[k] for k in keys if k in getattr(self, "nodes", {})}
+
+    def exclude_nodes(self, key, nodes):
+        self.__dict__.setdefault("exclusions", {})[key] = list(nodes)
 
 
 def backend(name, kind, *, max_jobs, cores=0, runtime=3000.0, wait=600.0, check=None, partitions=None):
@@ -323,6 +329,53 @@ class DispatchTest(unittest.TestCase):
         summary = tick(self.dispatch, slurm, now=NOW + timedelta(minutes=10))
         self.assertEqual(self.submitted_backends(summary), [])
         self.assertFalse(any(b["enabled"] for b in summary["backends"]))
+
+    def crash(self, task, job, minutes_ago=5):
+        finished = (NOW - timedelta(minutes=minutes_ago)).astimezone(timezone.utc).isoformat()
+        write_json_atomic(self.dispatch / "events" / f"{task}__{job}.json",
+                          {"task_index": task, "backend": "cpu", "outcome": "ran", "converged": False,
+                           "return_code": 1, "progress_frames": None, "failure_kind": "error",
+                           "wall_seconds": 40.0, "finished_utc": finished, "job_key": job, "host": "n1"})
+
+    def configure_guard(self, max_jobs=4):
+        self.configure([backend("cpu", "cpu", max_jobs=max_jobs, cores=10)])
+        config = json.loads((self.dispatch / "config.json").read_text())
+        write_json_atomic(self.dispatch / "config.json", {**config, "bad_node_guard": {"min_failures": 3}})
+
+    def test_bad_node_is_excluded_then_retried_after_48_hours(self):
+        self.configure_guard()
+        slurm = FakeSlurm()
+        slurm.jobs["900_9"] = JobInfo("900_9", "PENDING", NOW, None)                 # queued before the crashes
+        state = {"units": {"9": {"submissions": [{"backend": "cpu", "job_key": "900_9", "state": "PENDING",
+                                                  "submitted_at": NOW.isoformat()}],
+                                 "failed": False}}}
+        write_json_atomic(self.dispatch / "state.json", state)
+        # Three 2-node jobs crash at startup; bad node n1 is in all, each partner in one.
+        slurm.nodes = {"1_1": ["n1", "a"], "2_1": ["n1", "b"], "3_1": ["n1", "c"]}
+        for job in slurm.nodes:
+            self.crash(1, job)
+        summary = tick(self.dispatch, slurm, now=NOW)
+        self.assertEqual([d["node"] for d in summary["decisions"] if d["action"] == "exclude_node"], ["n1"])
+        self.assertEqual(summary["failed"], 0)                              # crashes did not use up attempts
+        self.assertTrue(all("--exclude=n1" in cmd for cmd in slurm.submitted))
+        self.assertEqual(slurm.exclusions["900_9"], ["n1"])                  # queued job moved off n1 too
+        later = tick(self.dispatch, slurm, now=NOW + timedelta(hours=47))
+        self.assertEqual(later["excluded_nodes"], {"n1": (NOW + timedelta(hours=48)).isoformat()})
+        retried = tick(self.dispatch, slurm, now=NOW + timedelta(hours=48, minutes=1))
+        self.assertEqual([d["node"] for d in retried["decisions"] if d["action"] == "retry_node"], ["n1"])
+        self.assertEqual(retried["excluded_nodes"], {})
+        self.assertEqual(slurm.exclusions["900_9"], [])                      # and allowed back onto n1
+
+    def test_two_startup_crashes_or_old_ones_exclude_nothing(self):
+        self.configure_guard()
+        slurm = FakeSlurm()
+        slurm.nodes = {"1_1": ["n1"], "2_1": ["n1"], "3_1": ["n1"]}
+        self.crash(1, "1_1"); self.crash(1, "2_1")
+        self.crash(1, "3_1", minutes_ago=120)                                # outside the 1 h window
+        summary = tick(self.dispatch, slurm, now=NOW)
+        self.assertEqual(summary["excluded_nodes"], {})
+        self.assertEqual(summary["failed"], 1)                              # 3 real failed attempts
+        self.assertFalse(any(arg.startswith("--exclude") for cmd in slurm.submitted for arg in cmd))
 
     def test_prefer_started_serves_relaxations_that_already_ran(self):
         self.configure([backend("gpu", "gpu", max_jobs=2)])
