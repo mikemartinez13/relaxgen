@@ -43,7 +43,16 @@ With ``"bad_node_guard": {...}`` in the config, a node behind repeated startup
 crashes (a job that exits with an error minutes after it starts, before its first
 relaxation step, such as MPI_Init failing on a bad node) is kept out of every job
 for ``exclude_seconds`` (48 h by default) and then tried again.  Those crashes do
-not count against ``max_attempts``.
+not count against ``max_attempts``.  A 2-node job names both of its nodes; when
+the crashes cannot tell the two apart, both are excluded.  ``peers`` lists other
+campaigns' dispatch directories whose excluded nodes this campaign avoids too,
+and ``max_excluded`` caps how many nodes the guards may exclude together.
+
+A launcher that sets ``DISPATCH_NODE_CHECK`` (a shell command, such as an MPI
+barrier over the whole allocation) has the worker run it before claiming the
+unit.  If it fails twice, the worker records the job's nodes in a
+``node_check_failed`` event and exits cleanly; the unit is resubmitted without
+losing an attempt, and the guard counts the event as a crash on those nodes.
 
 A manifest task with ``"withdrawn": true`` is no longer wanted: ``tick``
 cancels all of its jobs, queued or running, and never submits it again.
@@ -92,6 +101,8 @@ WAITING_FOR_NODES = {"None", "Priority", "Resources"}
 HISTORY_WINDOW = "now-3days"
 MAM_BALANCE = "/opt/mam/current/bin/mam-balance"
 CLAIM_REFRESH_SECONDS = 60
+NODE_CHECK_TIMEOUT_SECONDS = 300
+NODE_CHECK_RETRY_SECONDS = 30
 PREEMPT_POLL_SECONDS = 10
 
 
@@ -425,17 +436,34 @@ def startup_crash(event: dict[str, Any], max_seconds: float) -> bool:
     )
 
 
+def peer_exclusions(guard: dict[str, Any], now: datetime) -> dict[str, str]:
+    """Nodes the guards of the ``peers`` campaigns exclude right now, with their end times."""
+
+    found: dict[str, str] = {}
+    for peer in guard.get("peers", []):
+        try:
+            peer_state = read_json(Path(peer) / "state.json", {}) or {}
+        except (OSError, ValueError):
+            continue
+        for node, entry in (peer_state.get("bad_node_guard") or {}).get("excluded", {}).items():
+            if datetime.fromisoformat(entry["until"]).timestamp() > now.timestamp():
+                found[node] = max(found.get(node, ""), entry["until"])
+    return found
+
+
 def update_bad_nodes(
     guard: dict[str, Any], guard_state: dict[str, Any], events: dict[int, list[dict[str, Any]]],
-    slurm: SlurmCLI, now: datetime,
+    slurm: SlurmCLI, now: datetime, peer_excluded: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """Exclude nodes behind repeated startup crashes; retry them once the exclusion expires.
 
     A node is excluded when at least ``min_failures`` startup crashes within
-    ``window_seconds`` ran on it and are not explained by a node already
-    excluded: a crashed 2-node job names both of its nodes, but usually only one
-    is bad, so the node with the most crashes is taken first.  Crashes on an
-    excluded node are recorded in ``crash_jobs`` and do not count against
+    ``window_seconds`` ran on it (or failed the worker's node check there) and
+    are not explained by a node already excluded, here or by a peer campaign.  A
+    crashed 2-node job names both of its nodes, but usually only one is bad, so
+    the nodes with the most crashes are taken first; nodes tied for the most,
+    such as a pair that only ever crashed together, are all excluded.  Crashes on
+    an excluded node are recorded in ``crash_jobs`` and do not count against
     ``max_attempts``.
     """
 
@@ -449,32 +477,44 @@ def update_bad_nodes(
 
     crashes = [
         event for unit_events in events.values() for event in unit_events
-        if startup_crash(event, guard.get("startup_seconds", 300)) and event.get("finished_utc")
+        if (startup_crash(event, guard.get("startup_seconds", 300)) or event["outcome"] == "node_check_failed")
+        and event.get("finished_utc")
         and 0 <= now_ts - datetime.fromisoformat(event["finished_utc"]).timestamp() <= guard.get("window_seconds", 3600)
     ]
     job_nodes = guard_state.setdefault("job_nodes", {})
-    missing = [event["job_key"] for event in crashes if event["job_key"] not in job_nodes]
+    missing = [event["job_key"] for event in crashes if event["job_key"] not in job_nodes and not event.get("nodes")]
     if missing:
         try:
             job_nodes.update(slurm.job_nodes(missing))
         except (OSError, subprocess.SubprocessError):
             pass  # fall back to the worker's host below; retried next tick
     nodes_of = {
-        event["job_key"]: job_nodes.get(event["job_key"]) or ([event["host"]] if event.get("host") else [])
+        event["job_key"]: event.get("nodes") or job_nodes.get(event["job_key"])
+        or ([event["host"]] if event.get("host") else [])
         for event in crashes
     }
-    unexplained = [key for key, nodes in nodes_of.items() if not set(nodes) & set(excluded)]
+    known = set(excluded) | set(peer_excluded)
+    unexplained = [key for key, nodes in nodes_of.items() if not set(nodes) & known]
     while unexplained:
-        node, count = Counter(n for key in unexplained for n in nodes_of[key]).most_common(1)[0]
-        if count < guard.get("min_failures", 3):
+        counts = Counter(n for key in unexplained for n in set(nodes_of[key]))
+        top = max(counts.values(), default=0)
+        if top < guard.get("min_failures", 3):
+            break
+        tied = sorted(node for node, count in counts.items() if count == top)
+        if len(known) + len(tied) > guard.get("max_excluded", 24):
+            # So many failing nodes point at something other than bad nodes;
+            # excluding more would only starve the campaign.
+            decisions.append({"action": "guard_saturated", "nodes": tied, "crashes": top})
             break
         until = now + timedelta(seconds=guard.get("exclude_seconds", 48 * 3600))
-        excluded[node] = {"since": now.isoformat(), "until": until.isoformat(), "crashes": count}
-        decisions.append({"action": "exclude_node", "node": node, "crashes": count, "until": until.isoformat()})
-        unexplained = [key for key in unexplained if node not in nodes_of[key]]
+        for node in tied:
+            excluded[node] = {"since": now.isoformat(), "until": until.isoformat(), "crashes": top}
+            decisions.append({"action": "exclude_node", "node": node, "crashes": top, "until": until.isoformat()})
+        known |= set(tied)
+        unexplained = [key for key in unexplained if not set(nodes_of[key]) & known]
 
     attributed = set(guard_state.get("crash_jobs", []))
-    attributed |= {key for key, nodes in nodes_of.items() if set(nodes) & set(excluded)}
+    attributed |= {key for key, nodes in nodes_of.items() if set(nodes) & known}
     guard_state["crash_jobs"] = sorted(attributed)
     guard_state["job_nodes"] = {key: nodes for key, nodes in job_nodes.items() if key in nodes_of}
     return decisions
@@ -689,9 +729,10 @@ def _tick(dispatch_dir: Path, slurm: SlurmCLI, *, dry_run: bool, now: datetime) 
     #     let them back in once their exclusion expires.
     guard = config.get("bad_node_guard")
     guard_state = state.setdefault("bad_node_guard", {})
+    peer_excluded = peer_exclusions(guard, now) if guard else {}
     if guard:
-        decisions.extend(update_bad_nodes(guard, guard_state, events, slurm, now))
-    bad_nodes = sorted(guard_state.get("excluded", {})) if guard else []
+        decisions.extend(update_bad_nodes(guard, guard_state, events, slurm, now, sorted(peer_excluded)))
+    bad_nodes = sorted(set(guard_state.get("excluded", {})) | set(peer_excluded)) if guard else []
     infrastructure_crashes = set(guard_state.get("crash_jobs", []))
     claims_dir = dispatch_dir / "claims"
 
@@ -957,6 +998,7 @@ def _tick(dispatch_dir: Path, slurm: SlurmCLI, *, dry_run: bool, now: datetime) 
             for b in backends
         ],
         "excluded_nodes": {node: entry["until"] for node, entry in guard_state.get("excluded", {}).items()} if guard else {},
+        "peer_excluded_nodes": peer_excluded,
         "decisions": decisions,
     }
     if not dry_run:
@@ -988,6 +1030,18 @@ def worker(args: argparse.Namespace, slurm: SlurmCLI | None = None) -> int:
     if unit_done(task):
         write_json_atomic(event_path, {**event, "outcome": "already_done"})
         return 0
+    node_check = os.environ.get("DISPATCH_NODE_CHECK")
+    if node_check:
+        checked = time.time()
+        failure = run_node_check(node_check)
+        if failure is not None:
+            nodes = allocated_nodes()
+            write_json_atomic(event_path, {**event, "outcome": "node_check_failed", "nodes": nodes,
+                                           "check_output": failure, "wall_seconds": time.time() - checked,
+                                           "finished_utc": utc_now()})
+            print(f"[DISPATCH] Node check failed twice on {','.join(nodes)}; leaving task "
+                  f"{args.task_index} to be resubmitted elsewhere.\n{failure}")
+            return 0
     claim = dispatch_dir / "claims" / f"{args.task_index}.json"
     preempt = dispatch_dir / "preempt" / f"{args.task_index}.json"
     if not acquire_claim(claim, event):
@@ -1080,6 +1134,40 @@ def worker(args: argparse.Namespace, slurm: SlurmCLI | None = None) -> int:
     return return_code
 
 
+def run_node_check(command: str, attempts: int = 2) -> str | None:
+    """Run the launcher's node check; None when it passes, else the tail of its output."""
+
+    output = ""
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(NODE_CHECK_RETRY_SECONDS)
+        try:
+            result = subprocess.run(command, shell=True, capture_output=True, text=True,
+                                    timeout=NODE_CHECK_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            output = f"timed out after {NODE_CHECK_TIMEOUT_SECONDS} s"
+            continue
+        if result.returncode == 0:
+            return None
+        output = f"exit {result.returncode}: " + (result.stdout + result.stderr)[-1500:]
+    return output
+
+
+def allocated_nodes() -> list[str]:
+    """This job's nodes as host names (the local host outside Slurm)."""
+
+    nodelist = os.environ.get("SLURM_JOB_NODELIST")
+    if nodelist:
+        try:
+            names = subprocess.run(["scontrol", "show", "hostnames", nodelist], capture_output=True,
+                                   text=True, check=True).stdout.split()
+            if names:
+                return names
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return [socket.gethostname()]
+
+
 def acquire_claim(claim: Path, event: dict[str, Any]) -> bool:
     try:
         descriptor = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -1148,6 +1236,8 @@ def status(dispatch_dir: Path) -> None:
             print(f"  {'':20s} queued jobs held behind {len(backend['yielding_to'])} of your other GPU job(s)")
     for node, until in sorted(last.get("excluded_nodes", {}).items()):
         print(f"  excluded node {node} (startup crashes) until {until[:16]}, then retried")
+    for node, until in sorted(last.get("peer_excluded_nodes", {}).items()):
+        print(f"  avoiding node {node} (excluded by a peer campaign until {until[:16]})")
     submitted = [d for d in last["decisions"] if d["action"] == "submit"]
     print(f"  last tick submitted {len(submitted)} job(s)")
 

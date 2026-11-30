@@ -377,6 +377,84 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(summary["failed"], 1)                              # 3 real failed attempts
         self.assertFalse(any(arg.startswith("--exclude") for cmd in slurm.submitted for arg in cmd))
 
+    def test_pair_that_only_crashed_together_is_excluded_whole(self):
+        self.configure_guard()
+        slurm = FakeSlurm()
+        slurm.nodes = {"1_1": ["bad", "a"], "2_1": ["bad", "a"], "3_1": ["bad", "a"]}
+        for job in slurm.nodes:
+            self.crash(1, job)
+        summary = tick(self.dispatch, slurm, now=NOW)
+        self.assertEqual(sorted(summary["excluded_nodes"]), ["a", "bad"])     # not a coin toss between them
+        self.assertTrue(all("--exclude=a,bad" in cmd for cmd in slurm.submitted))
+
+    def test_nodes_a_peer_campaign_excludes_are_avoided(self):
+        peer = Path(self.tmp.name) / "peer_dispatch"
+        write_json_atomic(peer / "state.json", {"units": {}, "bad_node_guard": {"excluded": {
+            "n7": {"since": NOW.isoformat(), "until": (NOW + timedelta(hours=5)).isoformat()},
+            "old": {"since": NOW.isoformat(), "until": (NOW - timedelta(hours=1)).isoformat()}}}})
+        self.configure_guard()
+        config = json.loads((self.dispatch / "config.json").read_text())
+        config["bad_node_guard"]["peers"] = [str(peer)]
+        write_json_atomic(self.dispatch / "config.json", config)
+        slurm = FakeSlurm()
+        slurm.nodes = {"1_1": ["n7", "a"]}
+        self.crash(1, "1_1")
+        summary = tick(self.dispatch, slurm, now=NOW)
+        self.assertEqual(summary["peer_excluded_nodes"], {"n7": (NOW + timedelta(hours=5)).isoformat()})
+        self.assertTrue(all("--exclude=n7" in cmd for cmd in slurm.submitted))
+        state = json.loads((self.dispatch / "state.json").read_text())
+        self.assertIn("1_1", state["bad_node_guard"]["crash_jobs"])          # a crash on n7 costs no attempt
+
+    def test_guard_stops_excluding_once_too_many_nodes_fail(self):
+        self.configure_guard()
+        config = json.loads((self.dispatch / "config.json").read_text())
+        config["bad_node_guard"]["max_excluded"] = 2
+        write_json_atomic(self.dispatch / "config.json", config)
+        slurm = FakeSlurm()
+        slurm.nodes = {f"{j}_1": [f"n{j % 3}"] for j in range(1, 10)}       # n0, n1, n2: three crashes each
+        for job in slurm.nodes:
+            self.crash(1, job)
+        summary = tick(self.dispatch, slurm, now=NOW)
+        self.assertEqual(summary["excluded_nodes"], {})
+        self.assertEqual([d["action"] for d in summary["decisions"]][:1], ["guard_saturated"])
+
+    def test_failed_node_check_exits_cleanly_and_counts_as_a_crash_on_its_nodes(self):
+        self.configure_guard()
+        config = json.loads((self.dispatch / "config.json").read_text())
+        config["bad_node_guard"]["min_failures"] = 2
+        write_json_atomic(self.dispatch / "config.json", config)
+        marker = Path(self.tmp.name) / "ran"
+        for job_id, nodes in (("71", "bad,a"), ("72", "bad,b")):
+            env = {"DISPATCH_NODE_CHECK": "echo 'OFI get address vector map failed' >&2; exit 15",
+                   "SLURM_ARRAY_JOB_ID": job_id}
+            args = argparse.Namespace(dispatch_dir=self.dispatch, task_index=3, backend="cpu",
+                                      child=["touch", str(marker)])
+            with mock.patch.dict(os.environ, env), mock.patch.object(qe_dispatch, "NODE_CHECK_RETRY_SECONDS", 0), \
+                    mock.patch.object(qe_dispatch, "allocated_nodes", return_value=nodes.split(",")):
+                self.assertEqual(worker(args, slurm=FakeSlurm()), 0)        # COMPLETED, not FAILED
+        self.assertFalse(marker.exists())                                    # QE never started
+        self.assertFalse((self.dispatch / "claims" / "3.json").exists())
+        event = json.loads((self.dispatch / "events" / "3__71_3.json").read_text())
+        self.assertEqual((event["outcome"], event["nodes"]), ("node_check_failed", ["bad", "a"]))
+        self.assertIn("OFI get address vector map failed", event["check_output"])
+        for job_id in ("71", "72"):
+            path = self.dispatch / "events" / f"3__{job_id}_3.json"
+            event = json.loads(path.read_text())
+            event["finished_utc"] = NOW.astimezone(timezone.utc).isoformat()
+            write_json_atomic(path, event)
+        summary = tick(self.dispatch, FakeSlurm(), now=NOW)
+        self.assertEqual(list(summary["excluded_nodes"]), ["bad"])
+        self.assertEqual(summary["failed"], 0)
+
+    def test_passing_node_check_runs_the_task(self):
+        self.configure([backend("cpu", "cpu", max_jobs=0)])
+        marker = Path(self.tmp.name) / "ran"
+        args = argparse.Namespace(dispatch_dir=self.dispatch, task_index=4, backend="cpu",
+                                  child=["touch", str(marker)])
+        with mock.patch.dict(os.environ, {"DISPATCH_NODE_CHECK": "true"}):
+            worker(args, slurm=FakeSlurm())
+        self.assertTrue(marker.exists())
+
     def test_prefer_started_serves_relaxations_that_already_ran(self):
         self.configure([backend("gpu", "gpu", max_jobs=2)])
         config = json.loads((self.dispatch / "config.json").read_text())

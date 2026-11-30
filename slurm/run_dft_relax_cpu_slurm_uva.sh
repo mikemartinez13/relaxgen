@@ -61,6 +61,12 @@ cd "${PROJECT_ROOT}"
 if (( ${SLURM_JOB_NUM_NODES:-1} > 1 )); then
   # Every rank opens the QE outdir; a node-local TMPDIR exists only on the first node.
   export QE_TMP_BASE_DIR=${QE_TMP_BASE_DIR:-/scratch/${USER}/qe_tmp/${SLURM_JOB_ID}}
+  # A node shared with an overloaded job can fail Intel MPI startup ("OFI get
+  # address vector map failed") within seconds.  The dispatch worker first runs
+  # an MPI barrier over the whole allocation; when it fails twice, the job
+  # records its nodes and exits cleanly, and the dispatcher resubmits the unit
+  # away from them (qe_dispatch.py, bad_node_guard).
+  export DISPATCH_NODE_CHECK="mpirun -np ${SLURM_NTASKS} IMB-MPI1 -npmin ${SLURM_NTASKS} -iter 1 Barrier"
 else
   export QE_TMP_BASE_DIR=${QE_TMP_BASE_DIR:-${TMPDIR:-/tmp}}
 fi
