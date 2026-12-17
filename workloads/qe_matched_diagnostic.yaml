@@ -1,0 +1,15 @@
+# Pilot: the matched uMLIP-to-DFT QE diagnostic (relaxgen/dft/qe_matched_diagnostic.py).
+# Its tasks were pinned to GPU types; submit each group on its own type:
+#   python -m relaxgen.hpc submit --workload qe_matched_diagnostic --manifest M --gpus b200 --array 0-3
+
+name: qe_matched_diagnostic
+description: Pilot matched QE diagnostic (one pw.x run per task).
+runner:
+  style: scf
+  module: relaxgen.dft.qe_matched_diagnostic
+needs_qe: true
+gpu:
+  cpus_per_gpu: 4
+  mem_per_gpu: 44G
+cpu:
+  mem_per_rank: 16G

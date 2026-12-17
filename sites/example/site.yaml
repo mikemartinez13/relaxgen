@@ -1,0 +1,97 @@
+# Template for a new cluster.  Copy this folder to sites/<name>/, fill it in from
+# `sinfo` and `scontrol show partition`, then run:
+#
+#   python -m relaxgen.hpc check --site <name>      # paths, partitions, features, gres
+#
+# and the short test campaign in sites/README.md.  Keys are documented there.
+
+name: example
+description: Example cluster (template; never detected)
+detect:
+  slurm_cluster_names: []        # `scontrol show config | grep ClusterName`
+  hostname_patterns: []          # regexes on the login/compute host names
+  paths: []                      # a path that exists only on this cluster
+
+vars:
+  qe_root: /path/to/your/qe/builds   # referenced below as {qe_root}
+
+scratch: /scratch/$USER          # shared by all nodes; QE scratch of multi-node jobs
+
+pythons:
+  snb: ~/.conda/envs/snb/bin/python  # controller, QE runners, analysis
+  # fairchemv1: ~/.conda/envs/fairchemv1/bin/python
+  # fairchemv2: {path: ~/.conda/envs/fairchemv2/bin/python, pythonpath: false}
+default_python: snb
+
+job:
+  mail_type: FAIL                # sent only when mail_user is set
+  # account: mylab               # default Slurm account; better in your user override
+  # sbatch_extra: ["--qos=normal"]
+  export: {}
+  pre_run: ""
+
+envs:
+  qe-gpu:
+    purge: true                  # module purge first
+    modules: [nvhpc/26.1]        # loaded in order
+    source: []                   # shell files beside this site.yaml, for workarounds
+    export:
+      OMP_NUM_THREADS: ${SLURM_CPUS_PER_TASK:-4}
+  qe-cpu:
+    purge: true
+    modules: [openmpi, quantum-espresso]
+    export:
+      OMP_NUM_THREADS: "1"
+
+mpi:
+  # {ranks}, {cpus_per_task} and {nodes} are filled in inside the job.
+  srun-gpu: srun --ntasks={ranks} --cpus-per-task={cpus_per_task} --cpu-bind=none
+  mpirun: mpirun -np {ranks}
+
+codes:
+  qe-a100: {executable: "{qe_root}/qe-a100/bin/pw.x", env: qe-gpu, mpi: srun-gpu}
+  qe-cpu:
+    executable: pw.x             # a name is looked up on PATH after the env is set up
+    env: qe-cpu
+    mpi: mpirun
+    # node_check: mpirun -np {ranks} IMB-MPI1 -npmin {ranks} -iter 1 Barrier
+
+partitions:
+  gpu: {max_time: 2-00:00:00}
+  cpu: {max_time: 2-00:00:00}
+
+gpus:
+  a100:                          # the name used in --gpus
+    partition: gpu
+    constraint: a100             # Slurm feature (sinfo %f); null if the partition alone selects it
+    gres: a100                   # gres type (sinfo %G), used to recognise your other GPU jobs
+    typed_gres: false            # true: request --gres=gpu:a100:N instead of --gres=gpu:N
+    match: A100                  # regex the job's `nvidia-smi` GPU name must match
+    code: qe-a100                # omit for GPUs without a QE build (uMLIP jobs only)
+    queue_partitions: [gpu]      # partition names squeue/sacct show for these jobs
+    max_per_job: 4               # GPUs per node
+    # wait_prior_hours: 2
+
+cpus:
+  standard:                      # the name used in --cpus standard:RANKSxNODES
+    partition: cpu
+    constraint: null
+    cores: 64                    # usable cores per node
+    memory: 250G                 # usable memory per node
+    min_nodes: 1
+    max_nodes: 4
+    min_ranks: 1                 # QOS minimum CPUs per job (sacctmgr show qos format=name,mintres)
+    code: qe-cpu
+    queue_partitions: [cpu]
+default_cpu: standard
+
+defaults:
+  time: {gpu: "12:00:00", cpu: "24:00:00"}
+  wait_prior_hours: {gpu: 2, cpu: 1}
+  campaigns:
+    relax: {gpus: a100=8, cpus: standard:32x2=4}
+
+ticker:
+  mode: job                      # or scrontab where the cluster allows it
+  partition: cpu
+  time: 2-00:00:00

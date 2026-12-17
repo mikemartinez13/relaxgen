@@ -1,0 +1,31 @@
+# Single-point QE SCFs from an SCF manifest (umlip_dft_handoff_threshold.py
+# prepare-scf / prepare-backend-check), with Bi2Te3 defect-cell priors.
+
+name: scf
+description: One QE SCF per task.
+runner:
+  style: scf
+  module: relaxgen.prerelax.umlip_dft_handoff_threshold
+needs_qe: true
+
+dispatch:
+  handover_to_gpu: false
+  yield_to_my_gpu_jobs: false
+  # A CPU backend runs production SCFs only after its backend check agrees with
+  # the GPU reference (qe_dispatch check_tolerances).
+  check_dir: 10_qe_backend_check_fullnode
+  cpu_requires_check: true
+
+gpu:
+  cpus_per_gpu: 4
+  mem_per_gpu: 44G
+  runtime_prior_seconds:         # production SCF: A100 ~48 min, B200 ~29 min (2026-10-22)
+    default: 2900
+    b200: 1750
+    h100: 1700
+
+cpu:
+  mem_per_rank: 16G
+  irreducible_kpoints: 112
+  min_ranks_per_pool: 3
+  runtime_prior_seconds: null    # measured by the backend check

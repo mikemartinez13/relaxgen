@@ -1,0 +1,186 @@
+# UVA Research Computing: Rivanna and Afton (Slurm ClusterName "shen").
+#
+# Hardware checked with sinfo/scontrol on 2026-12-16.  Slurm accounts GPU jobs
+# submitted to "gpu" under per-type partitions (gpu-a100-80, gpu-b200, ...), and
+# standard jobs under standard-afton/standard-rivanna; queue_partitions lists
+# those names so queue waits and "give way to my other jobs" see the right jobs.
+# Keys are documented in sites/README.md.
+
+name: rivanna
+description: UVA Research Computing, Rivanna and Afton
+detect:
+  slurm_cluster_names: [shen]
+  hostname_patterns: ['^udc-']
+  paths: [/sfs/weka]
+
+vars:
+  # Your own QE GPU builds; override in ~/.config/relaxgen/sites/rivanna.yaml.
+  qe_root: /scratch/$USER/ai4mat/qe
+
+scratch: /scratch/$USER        # QE scratch of multi-node jobs (qe_tmp/<job id>)
+
+pythons:
+  snb: ~/.conda/envs/snb/bin/python
+  fairchemv1: ~/.conda/envs/fairchemv1/bin/python
+  fairchemv2: {path: ~/.conda/envs/fairchemv2/bin/python, pythonpath: false}
+default_python: snb
+
+job:
+  mail_type: FAIL              # used when mail_user is set (campaign file or user override)
+  export:
+    XDG_CACHE_HOME: ${TMPDIR:-/tmp}/${USER}-xdg-cache
+    MPLCONFIGDIR: ${TMPDIR:-/tmp}/${USER}-matplotlib
+  pre_run: mkdir -p "${XDG_CACHE_HOME}" "${MPLCONFIGDIR}"
+
+envs:
+  qe-gpu:
+    purge: true
+    source: [qe_gpu_env.sh]    # NVHPC 25.11 + OpenMPI runtime the GPU builds need
+    export:
+      OMP_NUM_THREADS: ${SLURM_CPUS_PER_TASK:-4}
+  qe-cpu:
+    purge: true
+    # The QE module only becomes visible after its compiler and MPI are loaded.
+    modules: [intel-compilers/2025.3.2, impi/2021.17.2, quantumespresso/7.5]
+    source: [qe_cpu_env.sh]    # Intel MPI bootstrap for one or several nodes
+    export:
+      OMP_NUM_THREADS: "1"
+
+mpi:
+  # The step inherits the job's GPUs; asking for them again per task makes Slurm
+  # bind to GPU-local cores and fail when the job got other cores.
+  srun-gpu: srun --ntasks={ranks} --cpus-per-task={cpus_per_task} --cpu-bind=none
+  intel-mpirun: mpirun -np {ranks}
+
+codes:
+  qe-a100: {executable: "{qe_root}/qe-7.5-a100/bin/pw.x", env: qe-gpu, mpi: srun-gpu}
+  qe-a40:  {executable: "{qe_root}/qe-7.5-a40/bin/pw.x", env: qe-gpu, mpi: srun-gpu}
+  qe-b200: {executable: "{qe_root}/qe-7.5-b200/bin/pw.x", env: qe-gpu, mpi: srun-gpu}
+  qe-cpu:
+    executable: pw.x           # from the quantumespresso module
+    env: qe-cpu
+    mpi: intel-mpirun
+    # A node shared with an overloaded job can fail Intel MPI startup ("OFI get
+    # address vector map failed").  Multi-node dispatch jobs run this barrier
+    # first; a node that fails it twice is avoided (qe_dispatch bad_node_guard).
+    node_check: mpirun -np {ranks} IMB-MPI1 -npmin {ranks} -iter 1 Barrier
+
+partitions:
+  gpu: {max_time: 3-00:00:00}
+  gpu-mig: {max_time: 3-00:00:00}
+  standard: {max_time: 7-00:00:00}
+  parallel: {max_time: 3-00:00:00}
+  interactive: {max_time: "12:00:00"}
+
+gpus:
+  a100:          # A100 40GB or 80GB
+    partition: gpu
+    constraint: a100
+    gres: a100
+    match: A100
+    code: qe-a100
+    queue_partitions: [gpu-a100-40, gpu-a100-80]
+    features: [a100, a100_40gb, a100_80gb, gpupod]
+  a100_80gb:
+    partition: gpu
+    constraint: a100_80gb
+    gres: a100
+    match: A100
+    code: qe-a100
+    queue_partitions: [gpu-a100-80]
+    features: [a100_80gb, a100, gpupod]
+  a100_40gb:
+    partition: gpu
+    constraint: a100_40gb
+    gres: a100
+    match: A100
+    code: qe-a100
+    queue_partitions: [gpu-a100-40]
+    features: [a100_40gb, a100]
+  b200:
+    partition: gpu
+    constraint: b200
+    gres: b200
+    match: B200
+    code: qe-b200
+    queue_partitions: [gpu-b200]
+  a40:
+    partition: gpu
+    constraint: a40
+    gres: a40
+    match: A40
+    code: qe-a40
+    queue_partitions: [gpu-a40]
+  a6000:         # no QE build: uMLIP and other command jobs only
+    partition: gpu
+    constraint: a6000
+    gres: a6000
+    match: A6000
+    queue_partitions: [gpu-a6000]
+  rtxpro6000:
+    partition: gpu
+    constraint: rtxpro6000
+    gres: rtx_pro_6000
+    match: RTX PRO 6000
+    queue_partitions: [gpu-rtxpro6000]
+  v100:
+    partition: gpu
+    constraint: v100
+    gres: v100
+    match: V100
+    queue_partitions: [gpu-v100]
+    max_per_job: 4
+  mig:           # one 24 GB slice of an RTX PRO 6000; QOS: at most 4 CPUs and 68G per job
+    partition: gpu-mig
+    constraint: null
+    gres: 1g.24gb
+    typed_gres: true
+    match: RTX PRO 6000
+    queue_partitions: [gpu-mig]
+    max_per_job: 1
+
+cpus:
+  parallel:      # Afton nodes, 2-64 per job
+    partition: parallel
+    cores: 96
+    memory: 750G
+    min_nodes: 2
+    min_ranks: 48                # QOS parallel: cpu=48,node=2 at least
+    max_nodes: 64
+    code: qe-cpu
+    queue_partitions: [parallel]
+    wait_prior_hours: 0.25   # 2-node probes waited a median 4-7 min, 2026-10-24
+  afton:
+    partition: standard
+    constraint: afton
+    cores: 96
+    memory: 750G
+    code: qe-cpu
+    queue_partitions: [standard-afton]
+    wait_prior_hours: 24
+  rivanna:
+    partition: standard
+    constraint: rivanna
+    cores: 40
+    memory: 375G
+    code: qe-cpu
+    queue_partitions: [standard-rivanna]
+    wait_prior_hours: 24
+default_cpu: parallel
+
+defaults:
+  time: {gpu: "12:00:00", cpu: "24:00:00"}   # 12 h GPU segments backfill well here
+  wait_prior_hours: {gpu: 3.4, cpu: 0.25}    # median 1-GPU 12 h queue probe, 2026-10-24
+  campaigns:
+    relax:
+      gpus: a100=10,b200=10
+      cpus: parallel:42x2=5
+    scf:
+      gpus: a100=16,b200=16
+      cpus: parallel:42x2=8,afton:42=8
+      time: {gpu: "03:00:00", cpu: "08:00:00"}
+
+ticker:
+  mode: scrontab                 # print a scrontab entry; `--mode job` uses a ticker job instead
+  partition: standard
+  time: 7-00:00:00

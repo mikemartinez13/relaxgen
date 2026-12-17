@@ -13,7 +13,7 @@
 #SBATCH --output=%x-%j.out
 set -euo pipefail
 module purge
-source "${RELAXGEN_ROOT:-/home/gqs7zr/ai4mat/relaxgen}/slurm/qe_gpu_runtime_uva.sh"
+source "${RELAXGEN_ROOT:-/home/gqs7zr/ai4mat/relaxgen}/sites/rivanna/qe_gpu_env.sh"
 GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)
 case "${GPU}" in *B200*) TYPE=b200 ;; *) TYPE=a100 ;; esac
 echo "GPU: ${GPU}"

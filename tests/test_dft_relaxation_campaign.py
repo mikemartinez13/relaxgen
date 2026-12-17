@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -209,7 +210,7 @@ class TightenTest(unittest.TestCase):
 
 
 class BackendTest(unittest.TestCase):
-    def test_h100_needs_matching_build(self):
+    def test_manifest_allows_any_backend_and_the_site_gives_the_mpi_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             structure = root / "start.extxyz"
@@ -218,11 +219,21 @@ class BackendTest(unittest.TestCase):
                 ["prepare", "--output-dir", str(root / "campaign"), "--structures", str(structure), "--labels", "lj"]
             ))
             manifest = root / "campaign" / "relax_manifest.json"
-            self.assertIn("h100", campaign.read_json(manifest)["tasks"][0]["resource_profile"].split("_or_"))
-            args = SimpleNamespace(manifest=manifest, task_index=0, backend="h100", allocated_device="test",
-                                   qe_executable=Path("/opt/qe-7.5-a100/bin/pw.x"), npool=1, deadline=None)
-            with self.assertRaisesRegex(ValueError, "does not visibly match h100"):
-                campaign.run_task(args)
+            self.assertEqual(campaign.read_json(manifest)["tasks"][0]["resource_profile"], "any")
+            args = campaign.build_parser().parse_args(
+                ["run-task", "--manifest", str(manifest), "--task-index", "0", "--backend", "h100",
+                 "--allocated-device", "1x H100", "--qe-executable", "/opt/qe/pw.x", "--npool", "2",
+                 "--mpi-command", "mpirun -np {ranks} --bind-to none"])
+            with mock.patch.dict(os.environ, {"SLURM_NTASKS": "2"}):
+                command = campaign._launch_command(args)
+        self.assertEqual(command, "mpirun -np 2 --bind-to none /opt/qe/pw.x -nk 2 -nd 1")
+
+    def test_without_a_site_template_gpus_use_srun_and_cpus_mpirun(self):
+        args = SimpleNamespace(qe_executable=Path("/opt/qe/pw.x"), npool=4, mpi_command=None, backend="cpu")
+        with mock.patch.dict(os.environ, {"SLURM_NTASKS": "8", "SLURM_CPUS_PER_TASK": "1"}):
+            self.assertEqual(campaign._launch_command(args), "mpirun -np 8 /opt/qe/pw.x -nk 4 -nd 1")
+            args.backend, args.npool = "a100", 8
+            self.assertTrue(campaign._launch_command(args).startswith("srun --ntasks=8 --cpus-per-task=1"))
 
 
 if __name__ == "__main__":

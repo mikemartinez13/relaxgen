@@ -1,0 +1,40 @@
+# Resumable fixed-cell BFGS relaxations (relaxgen/dft/dft_relaxation_campaign.py),
+# with priors measured on the Bi2Te3 defect cells.  Values here depend on the
+# material and the QE protocol, not on the cluster; sites/ holds the cluster.
+# A campaign file can override any of them:  workload: {base: relax, cpu: {...}}
+
+name: relax
+description: Resumable BFGS/QE relaxations; one job runs one segment of one relaxation.
+runner:
+  style: relax
+  module: relaxgen.dft.dft_relaxation_campaign
+needs_qe: true
+
+dispatch:
+  handover_to_gpu: true          # a GPU job takes a relaxation over from CPU as soon as it starts
+  min_segment_steps: 3           # a backend whose segment cannot fit 3 slow-case steps is not used
+  yield_to_my_gpu_jobs: true     # hold queued relaxations while your other jobs wait for the same GPUs
+  check_dir: 10_qe_backend_check_fullnode   # CPU backend check, used when found above the manifest
+  cpu_requires_check: false
+
+gpu:
+  cpus_per_gpu: 4
+  mem_per_gpu: 60G               # host memory per GPU
+  # Slow-case (from-scratch) production SCF seconds on one GPU (2026-10-22/29 timing tests).
+  step_prior_seconds:
+    default: 3100
+    a100: 2800
+    a100_40gb: 2800
+    a100_80gb: 2800
+    b200: 1750
+    h100: 1700
+  multi_gpu_exponent: 0.8        # n GPUs: step / n**0.8 (two GPUs ~1.75x faster)
+  runtime_prior_seconds: segment # relaxations run until the segment ends
+
+cpu:
+  mem_per_rank: 16G              # 4 GB/rank ran out of memory
+  irreducible_kpoints: 112       # the 6x6x6 mesh of these cells has no symmetry
+  min_ranks_per_pool: 3          # 84 ranks -> 28 pools, 42 -> 14
+  step_prior_seconds: 4800       # p90 of Stage B's measured steps on 84 ranks (2026-10-24)
+  step_prior_ranks: 84
+  runtime_prior_seconds: segment

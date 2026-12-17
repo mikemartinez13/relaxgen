@@ -1,5 +1,6 @@
-# Runtime environment for the qe-7.5-{a40,a100,b200} GPU builds.  Source it
-# after ``module purge`` in a launcher.
+# Runtime environment for the qe-7.5-{a40,a100,b200} GPU builds on Rivanna.
+# Sourced by every job that runs one of them (site.yaml, env qe-gpu), after
+# ``module purge``.
 #
 # The builds were compiled with NVHPC 25.11 + OpenMPI 5.0.7.  When /apps moved
 # to the 202606 software stack (which only ships nvhpc/26.1) those modules
@@ -38,7 +39,7 @@ export UCX_WARN_UNUSED_ENV_VARS=n
 export PMIX_MCA_gds=hash
 # srun refuses to start when more than one of SLURM_MEM_PER_{CPU,GPU,NODE} is
 # set, which happens when the job inherits SLURM_MEM_PER_CPU from the shell that
-# submitted it (sbatch --export=ALL).  The GPU launchers ask for memory per node.
+# submitted it (sbatch --export=ALL).  GPU jobs ask for memory per node.
 if [[ -n "${SLURM_MEM_PER_NODE:-}" ]]; then
   unset SLURM_MEM_PER_CPU SLURM_MEM_PER_GPU
 fi

@@ -4,6 +4,10 @@ Michael, this workflow deliberately stops after constructing the 14 unrelaxed,
 symmetry-inequivalent Bi16Te22 vacancy-pair structures. It does not generate
 ShakeNBreak distortions, run a uMLIP, or run QE automatically.
 
+> The `slurm/` launchers this page runs were replaced in December 2026 by
+> site files and `python -m relaxgen.hpc submit`. `docs/running_jobs.md` gives the
+> new command for each launcher; the old ones are in git history (`802c482`).
+
 ## Numerical and scientific contract
 
 - The inferred and canonical geometries are represented as NumPy `float64`.

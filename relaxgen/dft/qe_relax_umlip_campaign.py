@@ -142,7 +142,7 @@ def prepare(args: argparse.Namespace) -> dict:
                 "candidate_id": candidate,
                 "candidate_type": status["candidate_type"],
                 "source_kind": "umlip_endpoint",
-                "resource_profile": "a100_or_b200",
+                "resource_profile": "any",
                 "source_structure": row["endpoint"].as_posix(),
                 "source_file_sha256": file_sha256(row["endpoint"]),
                 "source_geometry_sha256": geometry_sha256(atoms),
@@ -313,11 +313,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run-task")
     run_parser.add_argument("--manifest", type=Path, required=True)
     run_parser.add_argument("--task-index", type=int, required=True)
-    run_parser.add_argument("--gpu-type", choices=("a100", "b200"), required=True)
+    run_parser.add_argument("--gpu-type", "--backend", dest="gpu_type", required=True,
+                            help="GPU type from the site file (a100, b200, ...) or cpu.")
     run_parser.add_argument("--allocated-gpu-name", required=True)
     run_parser.add_argument("--qe-executable", type=Path, required=True)
     run_parser.add_argument("--npool", type=int, default=1)
     run_parser.add_argument("--ndiag", type=int, default=1)
+    run_parser.add_argument("--mpi-command", help="MPI launch template with {ranks}, {cpus_per_task}, {nodes}.")
     run_parser.add_argument("--overwrite", action="store_true")
 
     summary_parser = subparsers.add_parser("summarize")

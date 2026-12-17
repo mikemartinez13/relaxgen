@@ -121,7 +121,8 @@ def prepare(args: argparse.Namespace) -> dict[str, Any]:
                 "task_id": f"{task_index:04d}_{label}",
                 "label": label,
                 "task_artifact_type": "dft_bfgs_relaxation",
-                "resource_profile": "a100_or_b200_or_h100_or_cpu",
+                # Any backend the site file can run QE on (relaxgen.hpc); recorded, not checked.
+                "resource_profile": "any",
                 "source_structure": spec,
                 "source_geometry_sha256": geometry_sha256(atoms),
                 "formula_counts": formula_counts(atoms),
@@ -172,24 +173,24 @@ def _deadline_unix(value: str | None) -> float:
         return datetime.fromisoformat(value).timestamp()
 
 
+def default_mpi_command(backend: str) -> str:
+    """MPI launch used when no site gives one (``relaxgen.hpc.run`` always does)."""
+
+    if backend == "cpu":
+        return "mpirun -np {ranks}"
+    # One rank and one GPU per k-point pool; the step inherits the job's GPUs.
+    return "srun --ntasks={ranks} --cpus-per-task={cpus_per_task} --cpu-bind=none"
+
+
 def _launch_command(args: argparse.Namespace) -> str:
+    """``pw.x`` behind the site's MPI launch command, with the job's k-point pools."""
+
     executable = args.qe_executable.expanduser().resolve()
     ranks = int(os.environ.get("SLURM_NTASKS", "1"))
-    if args.backend == "cpu":
-        # Intel MPI; the launcher selects its bootstrap for one or more nodes.
-        launcher = ["mpirun", "-np", str(ranks)]
-        pools = args.npool
-    elif os.environ.get("QE_GPU_LAUNCHER") == "mpirun":
-        # MPI builds without Slurm PMI support (NVHPC's HPC-X on the CS cluster)
-        # cannot be started by srun; their own mpirun starts them inside the job.
-        launcher = ["mpirun", "-np", str(ranks), "--bind-to", "none"]
-        pools = ranks
-    else:
-        # One rank and one GPU per k-point pool; the step inherits the job's GPUs.
-        launcher = ["srun", f"--ntasks={ranks}", "--cpus-per-task",
-                    os.environ.get("SLURM_CPUS_PER_TASK", "1"), "--cpu-bind=none"]
-        pools = ranks
-    return shlex.join([*launcher, executable.as_posix(), "-nk", str(pools), "-nd", "1"])
+    template = getattr(args, "mpi_command", None) or default_mpi_command(args.backend)
+    launcher = shlex.split(template.format(ranks=ranks, cpus_per_task=os.environ.get("SLURM_CPUS_PER_TASK", "1"),
+                                           nodes=os.environ.get("SLURM_JOB_NUM_NODES", "1")))
+    return shlex.join([*launcher, executable.as_posix(), "-nk", str(args.npool), "-nd", "1"])
 
 
 def load_frames(trajectory_path: Path) -> list[Atoms]:
@@ -390,11 +391,8 @@ def run_task(args: argparse.Namespace) -> dict[str, Any]:
     manifest = read_json(args.manifest.expanduser().resolve())
     protocol = manifest["protocol"]
     task = next(t for t in manifest["tasks"] if int(t["task_index"]) == args.task_index)
-    if args.backend not in task["resource_profile"].split("_or_"):
-        raise ValueError(f"Task {args.task_index} does not allow backend {args.backend}.")
-    if args.backend != "cpu" and f"qe-7.5-{args.backend}" not in args.qe_executable.as_posix():
-        raise ValueError(f"QE executable does not visibly match {args.backend}: {args.qe_executable}")
-
+    # Which QE build runs on which hardware is the site file's job (relaxgen.hpc.run
+    # checks the allocated GPU against it); the runner records what it was given.
     status_path = Path(task["status"])
     previous = read_json(status_path) if status_path.exists() else {}
     if previous.get("scientifically_converged") is True:
@@ -500,10 +498,11 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run-task", help="Run one relaxation segment inside an allocation.")
     run.add_argument("--manifest", type=Path, required=True)
     run.add_argument("--task-index", type=int, required=True)
-    run.add_argument("--backend", choices=("a100", "b200", "h100", "cpu"), required=True)
+    run.add_argument("--backend", required=True, help="GPU type from the site file (a100, h100, ...) or cpu.")
     run.add_argument("--allocated-device", required=True)
     run.add_argument("--qe-executable", type=Path, required=True)
-    run.add_argument("--npool", type=int, default=1, help="k-point pools (CPU backend).")
+    run.add_argument("--npool", type=int, default=1, help="k-point pools (one per GPU on GPUs).")
+    run.add_argument("--mpi-command", help="MPI launch template with {ranks}, {cpus_per_task}, {nodes}.")
     run.add_argument("--deadline", help="Job end time (ISO or Unix seconds); stop before it.")
     return parser
 

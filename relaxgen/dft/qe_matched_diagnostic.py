@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import re
 import shutil
 import subprocess
@@ -771,20 +772,13 @@ def run_task(
     manifest_path = args.manifest.expanduser().resolve()
     manifest = read_json(manifest_path)
     task = _task_from_manifest(manifest, args.task_index)
-    requested_profile = str(task["resource_profile"])
-    allowed_gpus = requested_profile.split("_or_")
-    if args.gpu_type not in allowed_gpus:
-        raise ValueError(
-            f"Task {args.task_index} requires {requested_profile}, not {args.gpu_type}."
-        )
+    # Which QE build runs on which hardware is the site file's job (relaxgen.hpc);
+    # the task's resource_profile is recorded, not enforced.
+    requested_profile = str(task.get("resource_profile", "any"))
     actual_gpu = str(args.gpu_type)
     qe_executable = args.qe_executable.expanduser().resolve()
     if not qe_executable.is_file() or not os.access(qe_executable, os.X_OK):
         raise FileNotFoundError(qe_executable)
-    if actual_gpu != "cpu" and f"qe-7.5-{actual_gpu}" not in qe_executable.as_posix():
-        raise ValueError(
-            f"QE executable does not visibly match {actual_gpu}: {qe_executable}"
-        )
 
     status_path = Path(task["status"])
     if status_path.is_file() and not args.overwrite:
@@ -827,22 +821,19 @@ def run_task(
     }
     write_json_atomic(status_path, status)
 
-    if actual_gpu == "cpu":
-        # The cluster's CPU build uses Intel MPI, whose mpirun bootstraps
-        # through Slurm; one rank per allocated task.
-        launcher = ["mpirun", "-np", os.environ.get("SLURM_NTASKS", "1")]
-    else:
-        # The step inherits the job's GPUs.  Requesting them again per task
-        # makes Slurm bind to GPU-local cores, and the step fails ("Unable to
-        # satisfy cpu bind request") whenever the job was allocated other
-        # cores.  One MPI rank per k-point pool; QE maps ranks to the GPUs.
-        launcher = [
-            "srun",
-            f"--ntasks={int(args.npool)}",
-            "--cpus-per-task",
-            os.environ.get("SLURM_CPUS_PER_TASK", "1"),
-            "--cpu-bind=none",
-        ]
+    template = getattr(args, "mpi_command", None)
+    if not template:
+        # Without a site's launch command: mpirun over the job's ranks on CPU;
+        # on GPUs one rank per k-point pool, the step inheriting the job's GPUs.
+        template = (
+            "mpirun -np {ranks}" if actual_gpu == "cpu"
+            else f"srun --ntasks={int(args.npool)} --cpus-per-task={{cpus_per_task}} --cpu-bind=none"
+        )
+    launcher = shlex.split(template.format(
+        ranks=os.environ.get("SLURM_NTASKS", "1"),
+        cpus_per_task=os.environ.get("SLURM_CPUS_PER_TASK", "1"),
+        nodes=os.environ.get("SLURM_JOB_NUM_NODES", "1"),
+    ))
     command = [
         *launcher,
         qe_executable.as_posix(),
@@ -1296,11 +1287,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run-task", help="Run one allocated QE task.")
     run_parser.add_argument("--manifest", type=Path, required=True)
     run_parser.add_argument("--task-index", type=int, required=True)
-    run_parser.add_argument("--gpu-type", choices=("a40", "a100", "b200"), required=True)
+    run_parser.add_argument("--gpu-type", "--backend", dest="gpu_type", required=True,
+                            help="GPU type from the site file (a40, a100, ...) or cpu.")
     run_parser.add_argument("--allocated-gpu-name", required=True)
     run_parser.add_argument("--qe-executable", type=Path, required=True)
     run_parser.add_argument("--npool", type=int, default=1)
     run_parser.add_argument("--ndiag", type=int, default=1)
+    run_parser.add_argument("--mpi-command", help="MPI launch template with {ranks}, {cpus_per_task}, {nodes}.")
     run_parser.add_argument("--overwrite", action="store_true")
 
     summary_parser = subparsers.add_parser("summarize", help="Validate and compare finished runs.")

@@ -1,0 +1,18 @@
+# Pilot: one QE BFGS relaxation per task of a uMLIP-endpoint campaign
+# (relaxgen/dft/qe_relax_umlip_campaign.py prepare / run-task).  Submit without
+# the controller, one GPU type per submission:
+#   python -m relaxgen.hpc submit --workload qe_umlip_campaign --manifest M --gpus a100=8
+
+name: qe_umlip_campaign
+description: Pilot QE relaxations of uMLIP endpoints (one pw.x relax per task).
+runner:
+  style: scf
+  module: relaxgen.dft.qe_relax_umlip_campaign
+needs_qe: true
+gpu:
+  cpus_per_gpu: 4
+  mem_per_gpu: 44G
+cpu:
+  mem_per_rank: 16G
+  irreducible_kpoints: 112
+  min_ranks_per_pool: 3

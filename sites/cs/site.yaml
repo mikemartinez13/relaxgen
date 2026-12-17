@@ -1,0 +1,73 @@
+# UVA Computer Science cluster (Slurm ClusterName "cs").
+#
+# Relaxations only: CPU nodes are about 0.43x an Afton core per rank and would
+# add ~3% to the GPUs (docs/cost_analysis/README.md), so no CPU node types are
+# listed.  There is no scrontab, so the ticker runs as a job on nolim.
+# Keys are documented in sites/README.md.
+
+name: cs
+description: UVA Computer Science cluster
+detect:
+  slurm_cluster_names: [cs]
+
+vars:
+  qe_root: /bigtemp/$USER/qe_builds
+
+scratch: /bigtemp/$USER
+
+pythons:
+  snb: ~/.conda/envs/snb/bin/python
+default_python: snb
+
+job:
+  mail_type: FAIL
+
+envs:
+  qe-gpu:
+    purge: true
+    modules: [nvhpc/26.1-CUDA-13.1.0]
+    source: [qe_gpu_env.sh]    # HPC-X MPI shipped with NVHPC
+    export:
+      OMP_NUM_THREADS: ${SLURM_CPUS_PER_TASK:-4}
+
+mpi:
+  hpcx-mpirun: mpirun -np {ranks} --bind-to none
+
+codes:
+  qe-h100: {executable: "{qe_root}/qe-7.5-h100/bin/pw.x", env: qe-gpu, mpi: hpcx-mpirun}
+  qe-a100: {executable: "{qe_root}/qe-7.5-a100/bin/pw.x", env: qe-gpu, mpi: hpcx-mpirun}
+
+partitions:
+  gpu: {max_time: 4-00:00:00}
+  nolim: {max_time: 20-00:00:00}
+
+gpus:
+  h100:          # H100 NVL 94 GB
+    partition: gpu
+    constraint: h100_94gb
+    gres: nvidia_h100_nvl
+    match: H100
+    code: qe-h100
+    queue_partitions: [gpu]
+  a100_80gb:     # the A100 40GB nodes are PCIe cards, 1.6x slower (2026-10-29)
+    partition: gpu
+    constraint: a100_80gb
+    gres: a100
+    match: A100
+    code: qe-a100
+    queue_partitions: [gpu]
+
+cpus: {}
+
+defaults:
+  time: {gpu: "24:00:00"}        # fits a whole Plan A relaxation on either GPU
+  wait_prior_hours: {gpu: 2}     # median wait of the six timing-test GPU jobs, 2026-10-28
+  campaigns:
+    relax:
+      gpus: h100=8,a100_80gb=8   # 12 GPUs match; the per-user limit is 40
+      cpus: none
+
+ticker:
+  mode: job
+  partition: nolim
+  time: 7-00:00:00

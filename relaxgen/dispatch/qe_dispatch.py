@@ -48,7 +48,7 @@ the crashes cannot tell the two apart, both are excluded.  ``peers`` lists other
 campaigns' dispatch directories whose excluded nodes this campaign avoids too,
 and ``max_excluded`` caps how many nodes the guards may exclude together.
 
-A launcher that sets ``DISPATCH_NODE_CHECK`` (a shell command, such as an MPI
+A job that sets ``DISPATCH_NODE_CHECK`` (a shell command, such as an MPI
 barrier over the whole allocation) has the worker run it before claiming the
 unit.  If it fails twice, the worker records the job's nodes in a
 ``node_check_failed`` event and exits cleanly; the unit is resubmitted without
@@ -57,9 +57,15 @@ losing an attempt, and the guard counts the event as a crash on those nodes.
 A manifest task with ``"withdrawn": true`` is no longer wanted: ``tick``
 cancels all of its jobs, queued or running, and never submits it again.
 
+Backends come from the cluster layer (``relaxgen.hpc``): ``init`` reads the
+site file of the cluster it runs on (``sites/<name>/site.yaml``) and the
+hardware asked for (``--gpus``, ``--cpus`` or a ``--campaign`` file), and
+writes one job script per backend under ``jobs/``.
+
 Layout under ``--dispatch-dir``::
 
     config.json   backends and policy (written by ``init``)
+    jobs/         one generated job script and job spec per backend (written by ``init``)
     state.json    submissions per unit (written only by ``tick``)
     claims/       one file per running unit (written only by workers)
     preempt/      hand-over requests from a GPU job to the CPU job holding a unit
@@ -94,7 +100,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from relaxgen.dispatch import clusters  # noqa: E402
 ACTIVE_STATES = {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "REQUEUED", "RESIZING", "SUSPENDED"}
 # Pending reasons of a job that is waiting only for nodes, not on a hold or dependency.
 WAITING_FOR_NODES = {"None", "Priority", "Resources"}
@@ -296,37 +301,16 @@ class SlurmCLI:
 
 
 def init(args: argparse.Namespace) -> dict[str, Any]:
-    dispatch_dir = args.dispatch_dir.expanduser().resolve()
-    config_path = dispatch_dir / "config.json"
-    if config_path.exists() and not args.overwrite:
-        raise FileExistsError(f"Refusing to overwrite {config_path}; pass --overwrite.")
-    manifest = args.manifest.expanduser().resolve()
-    cluster = args.cluster or clusters.detect_cluster()
-    config = {
-        "cluster": cluster,
-        "manifest": manifest.as_posix(),
-        "job_name": args.job_name,
-        "max_attempts": 3,
-        # Relaxations: a backend whose segment cannot fit this many slow-case steps
-        # is not used, and a backend with this many zero-progress segments inside
-        # the window is backed off for the rest of the window.
-        "min_segment_steps": 3,
-        "zero_progress_backoff_count": 2,
-        "zero_progress_window_seconds": 48 * 3600,
-        "claim_stale_seconds": 900,
-        "cpu_core_budget": args.cpu_core_budget,
-        # A CPU backend is used only when GPU completion is this many times later.
-        "cpu_preference_margin": 1.0,
-        "check_tolerances": {"energy_mev": 0.1, "max_force_ev_per_angstrom": 1.0e-3},
-        "workload": args.workload,
-        # Relaxations running on CPU move to a GPU as soon as one of their GPU jobs starts.
-        "handover_to_gpu": args.workload == "relax",
-        "backends": clusters.backends_for(cluster, args.workload, manifest.parent),
-    }
-    write_json_atomic(config_path, config)
-    for sub in ("claims", "events", "slurm", "preempt"):
-        (dispatch_dir / sub).mkdir(parents=True, exist_ok=True)
-    return config
+    """Write config.json and the backends' job scripts (see ``relaxgen.hpc.campaign``)."""
+
+    from relaxgen.hpc.campaign import init_campaign
+
+    return init_campaign(
+        dispatch_dir=args.dispatch_dir, manifest=args.manifest, job_name=args.job_name,
+        workload=args.workload, site=args.site, gpus=args.gpus, cpus=args.cpus,
+        campaign_file=args.campaign, account=args.account, gpu_time=args.gpu_time, cpu_time=args.cpu_time,
+        cpu_core_budget=args.cpu_core_budget, overwrite=args.overwrite,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -967,7 +951,7 @@ def _tick(dispatch_dir: Path, slurm: SlurmCLI, *, dry_run: bool, now: datetime) 
             ),
             *submit_args(backend["sbatch_args"], bad_nodes),
             *(["--hold"] if backend["name"] in yielding else []),
-            str(PROJECT_ROOT / backend["launcher"]),
+            backend["script"],
             config["manifest"],
         ]
         decision = {"action": "submit", "task": index, "backend": backend["name"]}
@@ -1010,7 +994,7 @@ def _tick(dispatch_dir: Path, slurm: SlurmCLI, *, dry_run: bool, now: datetime) 
 
 
 # --------------------------------------------------------------------------
-# Worker: claim, run the launcher's command, refresh the claim, report.
+# Worker: claim, run the job's command, refresh the claim, report.
 # --------------------------------------------------------------------------
 
 
@@ -1135,7 +1119,7 @@ def worker(args: argparse.Namespace, slurm: SlurmCLI | None = None) -> int:
 
 
 def run_node_check(command: str, attempts: int = 2) -> str | None:
-    """Run the launcher's node check; None when it passes, else the tail of its output."""
+    """Run the job's node check; None when it passes, else the tail of its output."""
 
     output = ""
     for attempt in range(attempts):
@@ -1246,14 +1230,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    init_parser = sub.add_parser("init", help="Write config.json for a manifest.")
+    init_parser = sub.add_parser(
+        "init", help="Write config.json and job scripts for a manifest.",
+        description="Set up a campaign from a site file and resource specs. Hardware comes from the site's "
+                    "defaults for the workload, then --campaign, then --gpus/--cpus. Examples: "
+                    "--gpus 'a100_80gb=10,b200x2=4' (type[xGPUS][=MAXJOBS]); "
+                    "--cpus 'parallel:42x2=5,afton:40' ([NODETYPE:]RANKSxNODES[/NPOOL][=MAXJOBS]); "
+                    "'none' disables a kind. See sites/README.md.")
     init_parser.add_argument("--dispatch-dir", type=Path, required=True)
     init_parser.add_argument("--manifest", type=Path, required=True)
-    init_parser.add_argument("--job-name", required=True, help="Slurm job name shared by this campaign's jobs.")
-    init_parser.add_argument("--cpu-core-budget", type=int, default=1000)
-    init_parser.add_argument("--workload", choices=("scf", "relax"), default="scf")
-    init_parser.add_argument("--cluster", choices=sorted(clusters.PROFILES),
-                             help="Backend profile (relaxgen/dispatch/clusters.py); detected from Slurm by default.")
+    init_parser.add_argument("--job-name", required=True,
+                             help="Slurm job name shared by this campaign's jobs; start it with qd_.")
+    init_parser.add_argument("--workload", help="Workload name (workloads/*.yaml) or file; default relax.")
+    init_parser.add_argument("--site", help="Site name or site.yaml path; detected from Slurm by default.")
+    init_parser.add_argument("--gpus", help="GPU entries, e.g. 'a100_80gb=10,b200x2=4', or none.")
+    init_parser.add_argument("--cpus", help="CPU entries, e.g. 'parallel:42x2=5', or none.")
+    init_parser.add_argument("--campaign", type=Path, help="Campaign YAML: hardware, account and policy.")
+    init_parser.add_argument("--account", help="Slurm account every job charges.")
+    init_parser.add_argument("--gpu-time", help="GPU job time limit, e.g. 12h (default: site).")
+    init_parser.add_argument("--cpu-time", help="CPU job time limit, e.g. 24h (default: site).")
+    init_parser.add_argument("--cpu-core-budget", type=int)
     init_parser.add_argument("--overwrite", action="store_true")
 
     tick_parser = sub.add_parser("tick", help="Refresh state and submit or cancel jobs.")
@@ -1263,19 +1259,28 @@ def build_parser() -> argparse.ArgumentParser:
     status_parser = sub.add_parser("status", help="Print the last tick's summary.")
     status_parser.add_argument("--dispatch-dir", type=Path, required=True)
 
-    worker_parser = sub.add_parser("worker", help="Claim a unit and run COMMAND (used by launchers).")
+    worker_parser = sub.add_parser("worker", help="Claim a unit and run COMMAND (used by job scripts).")
     worker_parser.add_argument("--dispatch-dir", type=Path, required=True)
     worker_parser.add_argument("--task-index", type=int, required=True)
     worker_parser.add_argument("--backend", required=True)
-    worker_parser.add_argument("child", nargs=argparse.REMAINDER, help="-- launcher command")
+    worker_parser.add_argument("child", nargs=argparse.REMAINDER, help="-- runner command")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "init":
-        config = init(args)
-        print(f"backends={[b['name'] for b in config['backends']]}")
+        from relaxgen.hpc.site import SiteError
+
+        try:
+            config = init(args)
+        except SiteError as error:
+            print(f"[ERROR] {error}", file=sys.stderr)
+            return 2
+        print(f"site={config['site']} workload={config['workload_name']}")
+        for backend in config["backends"]:
+            print(f"  {backend['name']:24s} max_jobs={backend['max_jobs']:<3d} sbatch {' '.join(backend['sbatch_args'])}")
+        print(f"job scripts: {Path(config['backends'][0]['script']).parent}")
     elif args.command == "tick":
         summary = tick(args.dispatch_dir, SlurmCLI(), dry_run=args.dry_run)
         print(json.dumps(summary, indent=2, default=str))

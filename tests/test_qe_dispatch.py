@@ -77,7 +77,7 @@ class FakeSlurm:
 
 def backend(name, kind, *, max_jobs, cores=0, runtime=3000.0, wait=600.0, check=None, partitions=None):
     return {
-        "name": name, "kind": kind, "launcher": "slurm/run_qe_scf_cpu_slurm_uva.sh",
+        "name": name, "kind": kind, "script": f"/campaign/jobs/{name}.sh",
         "sbatch_args": [], "env": {}, "max_jobs": max_jobs, "cores": cores,
         "wait_partitions": partitions or [name], "runtime_prior_seconds": runtime,
         "wait_prior_seconds": wait, "check": check,

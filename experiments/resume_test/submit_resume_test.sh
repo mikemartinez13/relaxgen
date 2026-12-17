@@ -17,8 +17,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 T=${T:-/sfs/weka/scratch/gqs7zr/ai4mat/results/bi2te3_2vte_pilot/13_dft_relax_resume_test}
-GPU=slurm/run_dft_relax_slurm_uva.sh
-CPU=slurm/run_dft_relax_cpu_slurm_uva.sh
+PYTHON=${PYTHON:-python}
 SEGMENTS=12
 ROTATION=(a100 b200 cpu a100 cpu b200)
 RECORD=${T}/submitted_jobs.tsv
@@ -26,18 +25,16 @@ RECORD=${T}/submitted_jobs.tsv
 
 submit() {  # arm segment backend dependency
   local arm=$1 segment=$2 backend=$3 dependency=$4
-  local args=(--parsable --array=0-3 --job-name="resume_${arm}" \
-    --output="${T}/${arm}/slurm/%x-%A_%a.out" --error="${T}/${arm}/slurm/%x-%A_%a.err")
-  [[ -n "${dependency}" ]] && args+=(--dependency="aftercorr:${dependency}")
+  local args=(--workload relax --manifest "${T}/${arm}/relax_manifest.json" --array=0-3
+              --job-name="resume_${arm}" --log-dir="${T}/${arm}/slurm")
+  [[ -n "${dependency}" ]] && args+=(--sbatch="--dependency=aftercorr:${dependency}")
   case "${backend}" in
-    a100|b200) args+=(--constraint="${backend}" --time=00:20:00 "${GPU}") ;;
-    a100-long) args+=(--constraint=a100 --time=06:00:00 "${GPU}") ;;
-    cpu) args+=(-p standard -N1 -C afton --ntasks=42 --mem-per-cpu=16G --time=00:30:00
-                --export=ALL,NPOOL=1 "${CPU}") ;;
+    a100|b200) args+=(--gpus "${backend}" --time=00:20:00) ;;
+    a100-long) args+=(--gpus a100 --time=06:00:00) ;;
+    cpu) args+=(--cpus afton:42/1 --time=00:30:00) ;;   # 42 ranks, one k-point pool
   esac
   local job
-  job=$(sbatch "${args[@]}" "${T}/${arm}/relax_manifest.json")
-  job=${job%%;*}
+  job=$("${PYTHON}" -m relaxgen.hpc submit "${args[@]}" | sed -n 's/^job_id=//p')
   printf '%s\t%s\t%s\t%s\t%s\n' "$(date --iso-8601=seconds)" "${arm}" "${segment}" "${backend}" "${job}" >>"${RECORD}"
   echo "${job}"
 }
