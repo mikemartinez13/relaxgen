@@ -17,7 +17,7 @@ at commit `68e4e5e`.
 | `relaxgen/structures/` | defect enumeration, ShakeNBreak candidates |
 | `relaxgen/prerelax/` | EqV3 / MACE-ft / UMA relaxers, uMLIP-to-DFT handoff thresholds |
 | `relaxgen/dft/` | resumable QE relaxation runner, QE diagnostics |
-| `relaxgen/dispatch/` | `qe_dispatch` controller (GPU/CPU backends, ticks), queue-wait survey, batch preparation |
+| `relaxgen/dispatch/` | `qe_dispatch` controller (GPU/CPU backends, ticks), queue-wait survey, batch preparation, `batches` (one batch folder per cluster) |
 | `relaxgen/hpc/` | cluster layer: reads site and workload files, writes job scripts, `submit`, ticker, in-job runner |
 | `relaxgen/analysis/` | endpoint diversity (symmetry-aware RMSD), figures, SCFs per relaxation, cost analysis |
 | `eqv3_fairchem/` | fairchem v1 fork with the EquiformerV3 model, needed to load the EqV3 checkpoint |
@@ -53,6 +53,19 @@ Each entry is one backend, and the controller sends each relaxation to the
 backend where it should finish first. Without `--gpus` or `--cpus`, the
 site's defaults are used.
 
+Relaxations are kept in one batch folder per cluster, each with its own
+manifest: `trajectories/<cluster>_eqv3_handoff/` (`rivanna`, `cs`, `delta`,
+`perlmutter`). Every relaxation is in exactly one batch folder, so a cluster only
+runs its own folder and two clusters never run the same relaxation.
+`python -m relaxgen.dispatch.batches move` moves relaxations between batch
+folders (the task folder moves with its trajectory and optimizer state; the old
+manifest entry is marked `moved_to`), and `batches index` writes
+`trajectories/index.json`, which lists every relaxation's batch folder and state.
+Manifests a batch has replaced are kept as `history/*/relax_manifest.archived.json`.
+After copying a batch folder to another cluster, run
+`python -m relaxgen.dft.relocate_manifest --manifest <folder>/relax_manifest.json`
+so its paths point at the new location.
+
 To stop a campaign, create `STOP` first and then cancel its jobs. Every worker
 that exits also runs a tick, so jobs cancelled without `STOP` can be resubmitted.
 `STOP` blocks new submissions but does not cancel anything:
@@ -68,6 +81,11 @@ Rivanna runs ticks from `scrontab`. The CS cluster has no `scrontab`, so
 `ticker` starts a job there that ticks every 10 minutes and queues its own
 successor until the campaign is done. The CS cluster has relaxation backends
 only, on H100 and A100 80GB GPUs.
+NCSA Delta has no `scrontab` either and also runs its ticker as a job. It charges
+GPU and CPU partitions to separate accounts (`<project>-delta-gpu`,
+`<project>-delta-cpu`), so set `job.account` and `ticker.account` in
+`~/.config/relaxgen/sites/delta.yaml`. Its relaxation backends are A100 40GB
+(`gpuA100x4`; `gpuA100x8` has the same card at 1.5x the cost). Delta has no A100 80GB.
 
 Relaxations give way to your other GPU jobs. While one of them waits for a
 GPU type the campaign uses (or names no GPU type), each tick holds the

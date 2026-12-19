@@ -1,0 +1,104 @@
+# NCSA Delta (Slurm ClusterName "delta").
+#
+# Hardware checked with sinfo/scontrol on 2026-12-17.  GPU types are selected by
+# partition, not by feature: every A100 node reports gres nvidia_a100, and the
+# node features (perf, projects, scratch, ...) say nothing about the GPU.
+#
+#   gpuA100x4  99 nodes, 4x A100-SXM4 40GB, 64 cores, 256 GB host memory
+#   gpuA100x8   6 nodes, 8x A100-SXM4 40GB, 128 cores, 2 TB host memory;
+#               billed 1.5x per GPU (TRESBillingWeights GRES/gpu=1500 vs 1000)
+#
+# Delta has no A100 80GB: a test job on gpuA100x8 (gpuc02, 2026-12-17) got
+# "NVIDIA A100-SXM4-40GB, 40960 MiB".  The same cards on gpuA100x8 cost 1.5x, so
+# use them only as overflow.
+#
+# "-interactive" (1 h) and "-preempt" variants of each partition exist; they are
+# not used here.  Delta charges GPU and CPU partitions to separate accounts
+# (<project>-delta-gpu, <project>-delta-cpu): put yours in
+# ~/.config/relaxgen/sites/delta.yaml as job.account (GPU) and ticker.account
+# (CPU).  There is no scrontab, so the ticker runs as a job on the cpu partition.
+# Keys are documented in sites/README.md.
+
+name: delta
+description: NCSA Delta
+detect:
+  slurm_cluster_names: [delta]
+  hostname_patterns: ['\.delta\.ncsa\.illinois\.edu$']
+
+vars:
+  # QE GPU builds; override in ~/.config/relaxgen/sites/delta.yaml.
+  qe_root: /work/hdd/bkjo/$USER/qe
+  # Conda envs on the flash tier: from /work/hdd (spinning disk) a cold `import torch`
+  # took 244 s and the relaxation runner 168 s; from /work/nvme 8 s and 3 s (2026-12-17).
+  conda_envs: /work/nvme/bkjo/$USER/conda/envs
+
+scratch: /work/hdd/bkjo/$USER       # Delta's shared scratch is /work/hdd
+
+pythons:
+  snb: "{conda_envs}/snb/bin/python"
+  # fairchemv1: "{conda_envs}/fairchemv1/bin/python"
+  # fairchemv2: {path: "{conda_envs}/fairchemv2/bin/python", pythonpath: false}
+default_python: snb
+
+job:
+  mail_type: FAIL
+  export:
+    PYTHONNOUSERSITE: "1"          # ~/.local packages must not shadow the conda env
+    XDG_CACHE_HOME: ${TMPDIR:-/tmp}/${USER}-xdg-cache
+    MPLCONFIGDIR: ${TMPDIR:-/tmp}/${USER}-matplotlib
+  pre_run: mkdir -p "${XDG_CACHE_HOME}" "${MPLCONFIGDIR}"
+
+envs:
+  qe-gpu:
+    purge: false                   # Cray PE: qe_gpu_env.sh runs `module reset` instead
+    source: [qe_gpu_env.sh]        # PrgEnv-nvidia + cray-mpich (CUDA GTL) + cray-fftw
+    export:
+      OMP_NUM_THREADS: ${SLURM_CPUS_PER_TASK:-4}
+
+mpi:
+  # The step inherits the job's GPUs; cray-mpich starts under srun directly.
+  srun-gpu: srun --ntasks={ranks} --cpus-per-task={cpus_per_task} --cpu-bind=none
+
+codes:
+  # QE 7.5, CMake, PrgEnv-nvidia 26.5, CUDA 13.2, sm_80 (built 2026-12-16).
+  qe-a100: {executable: "{qe_root}/q-e-qe-7.5/build-a100/bin/pw.x", env: qe-gpu, mpi: srun-gpu}
+
+partitions:
+  gpuA100x4: {max_time: 2-00:00:00}
+  gpuA100x8: {max_time: 2-00:00:00}
+  cpu: {max_time: 2-00:00:00}
+
+gpus:
+  a100_40gb:
+    partition: gpuA100x4
+    constraint: null
+    gres: nvidia_a100
+    match: A100.*40GB              # nvidia-smi: "NVIDIA A100-SXM4-40GB"
+    code: qe-a100
+    queue_partitions: [gpuA100x4]
+    max_per_job: 4
+  a100_40gb_8way:                 # same card, 8-GPU nodes, billed 1.5x per GPU
+    partition: gpuA100x8
+    constraint: null
+    gres: nvidia_a100
+    match: A100.*40GB              # nvidia-smi on gpuc02: "NVIDIA A100-SXM4-40GB"
+    code: qe-a100
+    queue_partitions: [gpuA100x8]
+    max_per_job: 8
+
+# CPU QE is not set up yet: no CPU build, and CPU jobs need the -delta-cpu account.
+cpus: {}
+
+defaults:
+  time: {gpu: "24:00:00"}          # fits a whole Plan A relaxation on an A100
+  wait_prior_hours: {gpu: 2}       # a guess; the controller replaces it with measured waits
+  campaigns:
+    relax:
+      gpus: a100_40gb=8
+      cpus: none
+
+ticker:
+  mode: job
+  partition: cpu
+  time: 2-00:00:00
+  # account: <project>-delta-cpu   # set in ~/.config/relaxgen/sites/delta.yaml

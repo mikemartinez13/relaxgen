@@ -6,16 +6,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
 from ase import Atoms
 from ase.io import read as ase_read
 
-from relaxgen.common.mace_compat import (
-    ensure_legacy_mace_codegen_compat,
-    patch_mace_calculator_runtime_dtype,
-    repair_legacy_e3nn_modules,
-)
 from relaxgen.common.qe_scratch import temporary_qe_outdir
+
+# torch and the MACE helpers are imported only by the functions that use them:
+# QE relaxations never need torch, and loading it reads ~4 GB of shared
+# libraries, which takes minutes from a busy Lustre file system (Delta, 2026-12-17).
 
 if TYPE_CHECKING:
     from ase.calculators.espresso import Espresso
@@ -71,7 +69,8 @@ class LoadedSample:
 def _to_numpy(value: Any, dtype: np.dtype | None = None) -> np.ndarray | None:
     if value is None:
         return None
-    if isinstance(value, torch.Tensor):
+    torch = sys.modules.get("torch")  # a tensor can only exist once torch is imported
+    if torch is not None and isinstance(value, torch.Tensor):
         array = value.detach().cpu().numpy()
     else:
         array = np.asarray(value)
@@ -121,6 +120,8 @@ def _pick_first_structure(data: Any) -> tuple[Any, Any, Any, Any, Any]:
 
 
 def load_pt_sample(pt_path: str | Path) -> LoadedSample:
+    import torch
+
     sample_path = Path(pt_path).expanduser().resolve()
     data = torch.load(sample_path, map_location="cpu", weights_only=False)
     pos, atom_type, mask, cell, pbc = _pick_first_structure(data)
@@ -249,7 +250,14 @@ def summarize_force_array(forces: np.ndarray) -> dict[str, float]:
 
 
 def build_mace_calculator(model_path: str | Path, device: str | None = None) -> "MACECalculator":
+    import torch
     from mace.calculators import MACECalculator
+
+    from relaxgen.common.mace_compat import (
+        ensure_legacy_mace_codegen_compat,
+        patch_mace_calculator_runtime_dtype,
+        repair_legacy_e3nn_modules,
+    )
 
     ensure_legacy_mace_codegen_compat()
     requested_device = str(device or "auto").strip()

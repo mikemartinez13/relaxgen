@@ -66,7 +66,8 @@ def ticker_command(dispatch_dir: Path, *, mode: str | None, minutes: int, time_l
         "sbatch", "--parsable", f"--job-name={name}", f"--partition={settings['partition']}", "--nodes=1",
         "--ntasks=1", "--cpus-per-task=1", f"--mem={settings.get('mem', '2G')}",
         f"--time={format_duration(seconds)}", f"--output={dispatch_dir}/slurm/%x-%j.out",
-        *common_args(site, JobOptions(account=config.get("ticker_account") or _account(config))),
+        *common_args(site, JobOptions(account=config.get("ticker_account") or settings.get("account")
+                                      or _account(config))),
         str(script_path),
     ]
     script = render_script(

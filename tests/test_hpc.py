@@ -351,6 +351,24 @@ class SubmitTest(Campaign):
 
 
 class TickerAndCheckTest(Campaign):
+    def test_delta_ticker_charges_its_own_account(self):
+        # Delta charges GPU and CPU partitions to separate accounts; the ticker runs on cpu.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "sites").mkdir()
+            (Path(tmp) / "sites" / "delta.yaml").write_text(yaml.safe_dump(
+                {"job": {"account": "lab-delta-gpu"}, "ticker": {"account": "lab-delta-cpu"}}))
+            with mock.patch.dict(os.environ, {"RELAXGEN_CONFIG_DIR": tmp}):
+                config = self.init(site="delta")
+                plan = ticker.ticker_command(self.dispatch, mode=None, minutes=10, time_limit=None)
+        self.assertEqual([b["name"] for b in config["backends"]], ["gpu-a100_40gb"])
+        gpu = config["backends"][0]
+        self.assertIn("--partition=gpuA100x4", gpu["sbatch_args"])
+        self.assertIn("--account=lab-delta-gpu", gpu["sbatch_args"])
+        self.assertFalse(any(a.startswith("--constraint") for a in gpu["sbatch_args"]))
+        self.assertEqual(gpu["yield_to"]["partitions"], ["gpuA100x4"])
+        self.assertIn("--partition=cpu", plan["sbatch"])
+        self.assertIn("--account=lab-delta-cpu", plan["sbatch"])
+
     def test_ticker_modes(self):
         self.init(gpus="a100", cpus="none")
         lines = ticker.ticker_command(self.dispatch, mode="scrontab", minutes=10, time_limit=None)["lines"]

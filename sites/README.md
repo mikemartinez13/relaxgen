@@ -18,6 +18,7 @@ each relaxation where it should finish first.
 |---|---|
 | `rivanna/` | UVA Rivanna/Afton (Slurm `ClusterName` `shen`) |
 | `cs/` | UVA CS cluster (`ClusterName` `cs`): H100 and A100 80GB, no scrontab |
+| `delta/` | NCSA Delta (`ClusterName` `delta`): A100 40GB (`gpuA100x4`, and 8-GPU nodes `gpuA100x8` at 1.5x), no scrontab |
 | `example/` | commented template for a new cluster (never detected) |
 
 `python -m relaxgen.hpc sites` lists them and shows which one matches the
@@ -171,4 +172,4 @@ Step-time priors are used until the campaign has measured its own steps.
 | `cpus` | per node type: `partition`, `constraint`, `cores`, `memory`, `min_nodes`, `max_nodes`, `min_ranks`, `code`, `queue_partitions`, `wait_prior_hours` |
 | `default_cpu` | the node type for CPU entries without one (`84x2`) |
 | `defaults` | `time` and `wait_prior_hours` per kind; `campaigns.<workload>` gives `gpus`, `cpus`, `time`, `gpu_max_jobs`, `cpu_max_jobs` |
-| `ticker` | `mode` (`scrontab` or `job`), and the `partition` and `time` of ticker jobs |
+| `ticker` | `mode` (`scrontab` or `job`), and the `partition`, `time` and `account` of ticker jobs (default account: the backends') |
